@@ -4,5 +4,12 @@ TO DO:
 * Upload main.c and other necessary files.
 * Check test#.sh to see how to run your code input/output wise.
 * Change Makefile accordingly.
+
+
+* Names: Sania Rashid (saniaras) and Neta Shubin (nshubin)
+
+TO RUN: 
+* Compile using "gcc -O2 main.c -o main" and run with "bash run_tests.sh" or,
+for an individual test, run with "bash tests/test#.sh"
   
 **If you change any of the tests, you will automatically get 0.**
