@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+// for pipe(), fork(), read(), write(), close(), and wait()
+#include <sys/wait.h>
+#include <unistd.h>
+
 #define MAX_UNIQUES 60000
 #define N 8 // number of mappers (from slides)
 #define M 2 // number of reducers (from slides)
@@ -176,82 +180,281 @@ int main() {
     // The hcreate hash table doesn't provide a way to iterate, so
     // store the words in an array too (also used for sorting).
 
-    /* INPUT SPLITTING - Sania Rashid
+    // Create pipes for communication between master, mappers, and reducers and check for errors on every pipe() call - Neta Shubin 
+    for (int i = 0; i < N; i++) {
+        if (pipe(masterToMappers[i]) < 0) {
+            printf("Error in creating pipes\n");
+            return 1;
+        }
+        for (int j = 0; j < M; j++) {
+            if (pipe(mappersToReducers[i][j]) < 0) {
+                printf("Error in creating pipes\n");
+                return 1;
+            }
+        }
+    }
+
+    for (int j = 0; j < M; j++) {
+        if (pipe(reducersToMaster[j]) < 0) {
+            printf("Error in creating pipes\n");
+            return 1;
+        }
+    }
+
+    // Do fork N mappers + M reducers
+    // Fork N mappers
+    for (int i = 0; i < N; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            printf("Error forking mapper\n");
+            return 1;
+        }
+        // If child process, close unused pipe ends and call mapper
+        if (pid == 0) {
+            // Mapper i reads from masterToMappers[i][0] and writes to mappersToReducers[i][0..M-1][1].
+            for (int m = 0; m < N; m++) {
+                if (m != i) {
+                    close(masterToMappers[m][0]); // Close read end of other mappers
+                }
+                close(masterToMappers[m][1]); // Close write end of all mappers
+
+                for (int r = 0; r < M; r++) {
+                    close(mappersToReducers[m][r][0]); // Close read end of all mappers to reducers
+                    if (m != i) {
+                        close(mappersToReducers[m][r][1]); // Close write end of other mappers to reducers
+                    }
+                }
+            }
+            // Close unused ends of reducersToMaster pipes
+            for (int r = 0; r < M; r++) {
+                close(reducersToMaster[r][0]);
+                close(reducersToMaster[r][1]);
+            }
+
+            // Call the mapper function for this child process
+            mapper(i);
+            exit(0);
+        }
+    }
+
+    // Fork M reducers
+    for (int j = 0; j < M; j++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            printf("Error forking reducer\n");
+            return 1;
+        }
+        // If child process, close unused pipe ends and call reducer
+        if (pid == 0) {
+            // Reducer j reads from mappersToReducers[0..N-1][j][0] and writes to reducersToMaster[j][1].
+            for (int m = 0; m < N; m++) {
+                // Close unused ends of masterToMappers pipes
+                close(masterToMappers[m][0]);
+                close(masterToMappers[m][1]);
+
+                for (int r = 0; r < M; r++) {
+                    if (r != j) {
+                        close(mappersToReducers[m][r][0]); // Close read end of other reducers
+                    }
+                    close(mappersToReducers[m][r][1]); // Close write end of all mappers to reducers
+                }
+            }
+            // Close unused ends of reducersToMaster pipes
+            for (int r = 0; r < M; r++) {
+                close(reducersToMaster[r][0]); // Close read end of all reducers to master
+                if (r != j) {
+                    close(reducersToMaster[r][1]); // Close write end of other reducers to master
+                }
+            }
+
+            // Call the reducer function for this child process
+            reducer(j);
+            exit(0);
+        }
+    }
+
+    for (int i = 0; i < N; i++) {
+        close(masterToMappers[i][0]);
+        for (int j = 0; j < M; j++) {
+            close(mappersToReducers[i][j][0]);
+            close(mappersToReducers[i][j][1]);
+        }
+    }
+    for (int j = 0; j < M; j++) {
+        close(reducersToMaster[j][1]);
+    }
+
+    // INPUT SPLITTING - Sania Rashid (full logic) + Neta Shubin (for cleaning input words aka lowercase/punctuation removal)
+    // Read input file, split words into N chunks, send to mappers
     int chunk = 0;
     char word[101];
     while (scanf("%100s", word) == 1) {
-        for (char *p = word; *p; p++) *p = tolower(*p);
-        write(masterToMappers[chunk % N][1], word, strlen(word) + 1);
-        chunk++;
-    }
-    for (int i = 0; i < N; i++) close(masterToMappers[i][1]);
-    */
+        char cleaned[101];
+        int c_idx = 0;
 
-    count* words = calloc(MAX_UNIQUES, sizeof(count));
-    int num_words = 0;
+        for (unsigned char *p = (unsigned char *)word; *p; p++) {
+            if (isalnum(*p)) {
+                cleaned[c_idx++] = (char)tolower(*p);
+            }
+        }
+        cleaned[c_idx] = '\0';
 
-    // Allocate hash table.
-    if (hcreate(MAX_UNIQUES) == 0) {
-        fprintf(stderr, "error creating hash table\n");
-        return 1;
-    }
-
-    char word[101]; // 100-char word plus NUL byte
-    while (scanf("%100s", word) != EOF) {
-        // Convert word to lower case in place.
-        for (char* p = word; *p; p++) {
-            *p = tolower(*p);
+        // Skip tokens that became empty 
+        if (c_idx == 0) {
+            continue;
         }
 
-        // Search for word in hash table.
-        ENTRY item = {word, NULL};
-        ENTRY* found = hsearch(item, FIND);
-        if (found != NULL) {
-            // Word already in table, increment count.
-            int* nptr = (int*)found->data;
-            (*nptr)++;
-        } else {
-            // Word not in table, insert it with count 1.
-            item.key = strdup(word); // need to copy word
-            if (item.key == NULL) {
+        size_t len_with_null = strlen(cleaned) + 1;
+        if (write(masterToMappers[chunk % N][1], cleaned, len_with_null) < 0) {
+            perror("write to mapper");
+            return 1;
+        }
+        chunk++;
+    }
+    // Signal EOF to all mappers
+    for (int i = 0; i < N; i++) close(masterToMappers[i][1]);
+
+    // Wait for reducer to send back the resulting word-wordCount - Neta Shubin
+    count *words = calloc(MAX_UNIQUES, sizeof(count));
+    if (words == NULL) {
+        fprintf(stderr, "out of memory in calloc\n");
+        return 1;
+    }
+    int num_words = 0; // Use as index in words array
+
+    // Read from reducersToMaster pipes
+    for (int j = 0; j < M; j++) {
+        int fd = reducersToMaster[j][0];
+        while (1) {
+            char buf[101];
+            int idx = 0;
+            ssize_t r;
+
+            // Read null-terminated word
+            while ((r = read(fd, &buf[idx], 1)) > 0) {
+                if (buf[idx] == '\0') {
+                    break;
+                }
+                if (idx < 100) {
+                    idx++;
+                }
+            }
+            buf[idx] = '\0';
+
+            // If no bytes were read at start of next record, reducer reached EOF
+            if (r <= 0 && idx == 0) {
+                break;
+            }
+
+            // Read count as int
+            int cnt = 0;
+            ssize_t c_bytes = read(fd, &cnt, sizeof(cnt));
+            if (c_bytes != (ssize_t)sizeof(cnt)) {
+                fprintf(stderr, "incomplete count read from reducer %d\n", j);
+                break;
+            }
+
+            if (num_words >= MAX_UNIQUES) {
+                fprintf(stderr, "exceeded MAX_UNIQUES\n");
+                return 1;
+            }
+
+            // Store the word and count in the words array
+            words[num_words].word = strdup(buf); // Store word
+            if (words[num_words].word == NULL) {
                 fprintf(stderr, "out of memory in strdup\n");
                 return 1;
             }
-            int* nptr = malloc(sizeof(int));
-            if (nptr == NULL) {
-                fprintf(stderr, "out of memory in malloc\n");
-                return 1;
-            }
-            *nptr = 1;
-            item.data = nptr;
-            ENTRY* entered = hsearch(item, ENTER);
-            if (entered == NULL) {
-                fprintf(stderr, "table full, increase MAX_UNIQUES\n");
-                return 1;
-            }
-
-            // And add to words list for iterating.
-            words[num_words].word = item.key;
+            words[num_words].count = cnt; // Store count
             num_words++;
         }
+        close(fd);
     }
 
-    // Iterate once to add counts to words list, then sort.
-    for (int i = 0; i < num_words; i++) {
-        ENTRY item = {words[i].word, NULL};
-        ENTRY* found = hsearch(item, FIND);
-        if (found == NULL) { // shouldn't happen
-            fprintf(stderr, "key not found: %s\n", item.key);
-            return 1;
+    // Reap all N + M child processes
+    for (int k = 0; k < N + M; k++) {
+        if (wait(NULL) < 0) {
+            perror("wait");
         }
-        words[i].count = *(int*)found->data;
     }
-    qsort(&words[0], num_words, sizeof(count), cmp_count); 
 
-    // Iterate again to print output.
+    // Sort results 
+    qsort(words, num_words, sizeof(count), alphabet_sort);
+
     for (int i = 0; i < num_words; i++) {
         printf("%s %d\n", words[i].word, words[i].count);
+        free(words[i].word);
     }
+    free(words);
 
     return 0;
+    
+
+    // count* words = calloc(MAX_UNIQUES, sizeof(count));
+    // int num_words = 0;
+
+    // // Allocate hash table.
+    // if (hcreate(MAX_UNIQUES) == 0) {
+    //     fprintf(stderr, "error creating hash table\n");
+    //     return 1;
+    // }
+
+    // char word[101]; // 100-char word plus NUL byte
+    // while (scanf("%100s", word) != EOF) {
+    //     // Convert word to lower case in place.
+    //     for (char* p = word; *p; p++) {
+    //         *p = tolower(*p);
+    //     }
+
+    //     // Search for word in hash table.
+    //     ENTRY item = {word, NULL};
+    //     ENTRY* found = hsearch(item, FIND);
+    //     if (found != NULL) {
+    //         // Word already in table, increment count.
+    //         int* nptr = (int*)found->data;
+    //         (*nptr)++;
+    //     } else {
+    //         // Word not in table, insert it with count 1.
+    //         item.key = strdup(word); // need to copy word
+    //         if (item.key == NULL) {
+    //             fprintf(stderr, "out of memory in strdup\n");
+    //             return 1;
+    //         }
+    //         int* nptr = malloc(sizeof(int));
+    //         if (nptr == NULL) {
+    //             fprintf(stderr, "out of memory in malloc\n");
+    //             return 1;
+    //         }
+    //         *nptr = 1;
+    //         item.data = nptr;
+    //         ENTRY* entered = hsearch(item, ENTER);
+    //         if (entered == NULL) {
+    //             fprintf(stderr, "table full, increase MAX_UNIQUES\n");
+    //             return 1;
+    //         }
+
+    //         // And add to words list for iterating.
+    //         words[num_words].word = item.key;
+    //         num_words++;
+    //     }
+    // }
+
+    // // Iterate once to add counts to words list, then sort.
+    // for (int i = 0; i < num_words; i++) {
+    //     ENTRY item = {words[i].word, NULL};
+    //     ENTRY* found = hsearch(item, FIND);
+    //     if (found == NULL) { // shouldn't happen
+    //         fprintf(stderr, "key not found: %s\n", item.key);
+    //         return 1;
+    //     }
+    //     words[i].count = *(int*)found->data;
+    // }
+    // qsort(&words[0], num_words, sizeof(count), cmp_count); 
+
+    // // Iterate again to print output.
+    // for (int i = 0; i < num_words; i++) {
+    //     printf("%s %d\n", words[i].word, words[i].count);
+    // }
+
+    // return 0;
 }
