@@ -1,0 +1,3 @@
+* main.c:
+- added mapper() that takes in an int pipe index, reads words one character at a time from masterToMappers, builds a word count using a hash table (increments the existing count if the word alreadu exists, or inserts with a count of 1 if it is new), then once it has read everything,  it routes the word-count pairs to the correct reducer through mappersToReducers.
+- added reducer() whcih reads the word-count pairs from all 8 mappers from mappersToReducers, gathers the counts across the mappers using a hash table (word appears in multiple mappers -> count is summed), sorts the word list, and writes each result to master through reducersToMaster.
